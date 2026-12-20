@@ -1,0 +1,606 @@
+name: SupoClip public frontend fixture
+'on':
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: supoclip-synthetic-only
+  cancel-in-progress: false
+jobs:
+  frontend:
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.actor == github.repository_owner &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.name == 'supoclip-frontend-qualification' &&
+      github.event.repository.fork == false &&
+      github.run_number == '1' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - name: Validate public source and reproducible context
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          cd "$RUNNER_TEMP"
+          cat > public-source.py <<'LAB_EOF'
+          # Verify the public frontend, no private repository checkout.
+          import io,hashlib,tarfile,sys,urllib.request,zipfile,shutil,tempfile,json
+          from pathlib import Path
+          rev="a557bbb2982e837a835044d36b9ceab0b122934d"
+          ctx="fad25c3ab015c807ef5f6f480431bb38ec51ec843b047a978c3347ed1f91ba04"
+          prefix='supoclip-'+rev+'/'
+          assert __debug__ and sys.flags.isolated
+          def public_context(z):
+              items={}
+              for f in z.infolist():
+                  if f.is_dir() or not f.filename.startswith(prefix):continue
+                  p=f.filename[len(prefix):]
+                  if p not in ('LICENSE','.dockerignore','CHANGELOG.md') and not p.startswith('frontend/'):continue
+                  if Path(p).name.startswith('.env'):continue
+                  assert p not in items and not p.startswith('/') and '..' not in Path(p).parts and ':' not in p and '\\' not in p and f.file_size<=10000000
+                  assert len(items)<536
+                  items[p]=z.read(f)
+                  assert sum(map(len,items.values()))<10000000
+              assert hashlib.sha256(items['LICENSE']).hexdigest()=='2d57b88304ae76aa40722515c6f740ee8f6473e9d057c3e29b8ba08eeebd4e38'
+              buf=io.BytesIO()
+              with tarfile.open(fileobj=buf,mode="w",format=tarfile.GNU_FORMAT) as t:
+                  for p,v in sorted(items.items()):
+                      h=tarfile.TarInfo(p);h.mode=0o644;h.size=len(v);t.addfile(h,io.BytesIO(v))
+              assert hashlib.sha256(buf.getbuffer()).hexdigest()==ctx
+              return buf.getvalue()
+          def prepare():
+              url='https://codeload.github.com/FujiwaraChoki/supoclip/zip/'+rev
+              with tempfile.TemporaryFile() as tmp:
+                  with urllib.request.urlopen(url,timeout=60) as src:
+                      assert src.url==url
+                      while chunk:=src.read(65536):
+                          assert tmp.tell()+len(chunk)<=67108864
+                          tmp.write(chunk)
+                  tmp.seek(0)
+                  with zipfile.ZipFile(tmp) as z:Path('verified-context.tar').write_bytes(public_context(z))
+              Path('inputs.json').write_text(json.dumps({'fixture_only':{'NEXT_PUBLIC_API_URL': 'http://127.0.0.1:8000', 'NEXT_PUBLIC_APP_URL': 'http://127.0.0.1:3107', 'NEXT_PUBLIC_SELF_HOST': 'true', 'NEXT_PUBLIC_PRO_PRICE_MONTHLY': '9.99', 'NEXT_PUBLIC_SCALE_PRICE_MONTHLY': '24.99', 'NEXT_PUBLIC_PRO_PRICE_ANNUAL': '99.90', 'NEXT_PUBLIC_SCALE_PRICE_ANNUAL': '249.90', 'NEXT_PUBLIC_PRO_PLAN_MINUTE_LIMIT': '600', 'NEXT_PUBLIC_SCALE_PLAN_MINUTE_LIMIT': '1500', 'NEXT_PUBLIC_SOCIAL_PUBLISHING': 'false', 'NEXT_PUBLIC_DATAFAST_WEBSITE_ID': '', 'NEXT_PUBLIC_DATAFAST_DOMAIN': '', 'NEXT_PUBLIC_DATAFAST_ALLOW_LOCALHOST': 'false', 'NEXT_PUBLIC_POSTHOG_KEY': '', 'NEXT_PUBLIC_POSTHOG_HOST': 'http://127.0.0.1:8000', 'NEXT_PUBLIC_MAX_VIDEO_UPLOAD_BYTES': '4000000000'},'context':ctx,'production_values_verified':False,'public_args':['NEXT_PUBLIC_API_URL', 'NEXT_PUBLIC_APP_URL', 'NEXT_PUBLIC_SELF_HOST', 'NEXT_PUBLIC_PRO_PRICE_MONTHLY', 'NEXT_PUBLIC_SCALE_PRICE_MONTHLY', 'NEXT_PUBLIC_PRO_PRICE_ANNUAL', 'NEXT_PUBLIC_SCALE_PRICE_ANNUAL', 'NEXT_PUBLIC_PRO_PLAN_MINUTE_LIMIT', 'NEXT_PUBLIC_SCALE_PLAN_MINUTE_LIMIT', 'NEXT_PUBLIC_SOCIAL_PUBLISHING', 'NEXT_PUBLIC_DATAFAST_WEBSITE_ID', 'NEXT_PUBLIC_DATAFAST_DOMAIN', 'NEXT_PUBLIC_DATAFAST_ALLOW_LOCALHOST', 'NEXT_PUBLIC_POSTHOG_KEY', 'NEXT_PUBLIC_POSTHOG_HOST', 'NEXT_PUBLIC_MAX_VIDEO_UPLOAD_BYTES']}))
+              print('PASS public AGPL source and Docker context',ctx)
+          if __name__=='__main__':
+              try:prepare()
+              except Exception as exc:
+                  print("HOLD public source validation",type(exc).__name__,file=sys.stderr)
+                  sys.exit(1)
+          LAB_EOF
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LAB_PLATFORM=github-hosted python3 -IB public-source.py
+      - name: Prepare isolated synthetic probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          cd "$RUNNER_TEMP"
+          cat > lab-http.cjs <<'LAB_EOF'
+          'use strict';
+          // Run only inside the disposable, network-isolated namespace. No public endpoints.
+          const http = require('node:http');
+          const { createHmac, timingSafeEqual } = require('node:crypto');
+          const { setTimeout: sleep } = require('node:timers/promises');
+          const FRONT = 'http://127.0.0.1:3107', BACK = 'http://127.0.0.1:8000';
+          const EMAIL = 'lab-user@example.invalid', TRACE = 'lab-trace-0001', DATA = 'tiny-lab-only';
+          const META = { filename: 'lab.mp4', size: DATA.length, contentType: 'video/mp4' };
+          const AUTH = '/api/upload/authorization', UPLOAD = '/api/upload', TASKS = '/api/tasks';
+          const FONTS = '/api/fonts', NEWS = '/api/announcements', SESSION = '/api/auth/get-session';
+          const SIGNED = ['x-supoclip-user-id', 'x-supoclip-ts', 'x-supoclip-signature'];
+          function check(ok) { if (!ok) throw Error('fixture check'); }
+          function form() {
+            const body = new FormData();
+            body.append('video', new Blob([DATA], { type: META.contentType }), META.filename);
+            return body;
+          }
+
+          function makeMock(secret) {
+            const order = ['GET /fonts', 'GET /api/fonts', 'GET /tasks/', 'POST /upload/authorize',
+                           'POST /upload', 'POST /upload'];
+            let count = 0, rejected = 0, id = '';
+            async function handle(req) {
+              try {
+                const step = count;
+                check(id && !rejected && req.url.startsWith(BACK + '/') &&
+                      req.method + ' ' + req.url.slice(BACK.length) === order[step]);
+                check(!req.headers.has('cookie') && !req.headers.has('authorization'));
+                const [uid, ts, sig] = SIGNED.map(k => req.headers.get(k));
+                check(uid === id && /^\d{10}$/.test(ts) && Math.abs(Date.now()/1000 - Number(ts)) <= 60);
+                const mac = createHmac('sha256', secret).update(uid + ':' + ts).digest();
+                check(/^[0-9a-f]{64}$/.test(sig) && timingSafeEqual(mac, Buffer.from(sig, 'hex')));
+                if (step !== 4) check(req.headers.get('x-trace-id') === TRACE);
+                if (step === 3) {
+                  const meta = await req.json();
+                  check(Object.keys(meta).length === 3 && Object.keys(META).every(k => meta[k] === META[k]));
+                } else if (step >= 4) {
+                  const body = await req.formData(), video = body.get('video');
+                  check([...body].length === 1 && video?.name === META.filename &&
+                        video.type === META.contentType && await video.text() === DATA);
+                }
+                count++;
+                const result = step === 1 ? { fonts: ['lab-font'] } : step === 2 ? { tasks: [] } :
+                               step >= 4 ? { video_path: 'mock-only.mp4' } : {};
+                return Response.json(result, { status: step === 0 || step === 3 ? 404 : 200,
+                                               headers: { 'x-trace-id': TRACE } });
+              } catch { rejected++; return Response.json({}, { status: 403 }); }
+            }
+            return { handle, identify(uid) { id = uid; }, valid(n) { return !rejected && count === n; } };
+          }
+
+          // Only first mode opens this socket. A networkless throwaway container is required.
+          async function listen(handle) {
+            const server = http.createServer(async (req, res) => {
+              try {
+                check(req.headers.host === '127.0.0.1:8000' && /^\/[a-z/]+$/.test(req.url));
+                const chunks = [];
+                let bytes = 0;
+                for await (const c of req) { bytes += c.length; check(bytes <= 8192); chunks.push(c); }
+                const r = await handle(new Request(BACK + req.url, { method: req.method, headers: req.headers,
+                                                    body: bytes ? Buffer.concat(chunks) : undefined }));
+                res.writeHead(r.status, Object.fromEntries(r.headers));
+                res.end(await r.text());
+              } catch { res.writeHead(400); res.end(); }
+            });
+            server.requestTimeout = 5000;
+            await new Promise((resolve, reject) => {
+              server.once('error', reject);
+              server.listen(8000, '127.0.0.1', resolve);
+            });
+            return () => { server.close(); server.closeAllConnections(); };
+          }
+
+          async function run(env, { wire = fetch, open = listen, clock = () => performance.now(), wait = sleep } = {}) {
+            let phase = 'configuration', status = 0, cookie = '', uid = '', close;
+            const mode = env.LAB_MODE, password = env.LAB_PASSWORD, secret = env.LAB_BACKEND_SECRET;
+            const out = { ok: false, mode: 'invalid' };
+            async function read(path, body, expected = 200, direct = null) {
+              const headers = direct || { origin: FRONT, 'x-trace-id': TRACE, ...(cookie && { cookie }) };
+              if (body !== undefined && !(body instanceof FormData)) {
+                headers['content-type'] = 'application/json';
+                body = JSON.stringify(body);
+              }
+              status = 0;
+              const r = await wire((direct ? BACK : FRONT) + path, {
+                method: body === undefined ? 'GET' : 'POST', headers, body,
+                signal: AbortSignal.timeout(5000), redirect: 'error'
+              });
+              status = r.status;
+              check(status === expected && !r.redirected);
+              if (path === '/api/auth/sign-up/email' || path === '/api/auth/sign-in/email') {
+                cookie = r.headers.getSetCookie().map(v => v.split(';')[0]).join('; ');
+                check(cookie.length > 0);
+              }
+              if (path === NEWS) check(r.headers.get('cache-control')?.includes('no-store'));
+              if (expected === 200 && (path === TASKS || path === UPLOAD))
+                check(r.headers.get('x-trace-id') === TRACE);
+              return r.json();
+            }
+            async function session() {
+              const body = await read(SESSION);
+              check(body?.user?.email === EMAIL && body.user.id === uid && body.session?.userId === uid);
+            }
+            async function news() {
+              const a = (await read(NEWS)).announcements;
+              check(Array.isArray(a) && a.length === 1 && a[0].title === 'lab-visible');
+            }
+            try {
+              check(['first', 'resume', 'load'].includes(mode));
+              out.mode = mode;
+              check(typeof password === 'string' && password.length >= 12 && password.length <= 128);
+              const mock = makeMock(secret);
+              if (mode === 'first') {
+                check(typeof secret === 'string' && secret.length >= 32 && secret.trim() === secret && secret !== password);
+                phase = 'mock-listen';
+                close = await open(mock.handle);
+                phase = 'unauthorized';
+                for (const path of [FONTS, TASKS, AUTH, UPLOAD])
+                  await read(path, path === AUTH ? META : path === UPLOAD ? form() : undefined, 401);
+                check(mock.valid(0));
+                out.rejections = 4;
+              }
+              phase = mode === 'first' ? 'signup' : 'signin';
+              const account = { email: EMAIL, password };
+              const login = mode === 'first'
+                ? await read('/api/auth/sign-up/email', { name: 'Lab User', ...account })
+                : await read('/api/auth/sign-in/email', account);
+              uid = login?.user?.id;
+              check(typeof uid === 'string' && uid.length > 0);
+              mock.identify(uid);
+              phase = 'session';
+              await session();
+              out.session = true;
+              phase = 'announcements';
+              await news();
+              out.visible = 1;
+              if (mode === 'first') {
+                phase = 'fonts-fallback';
+                check((await read(FONTS)).fonts?.[0] === 'lab-font' && mock.valid(2));
+                phase = 'tasks-read';
+                const tasks = (await read(TASKS)).tasks;
+                check(Array.isArray(tasks) && !tasks.length && mock.valid(3));
+                phase = 'upload-authorization';
+                const a = await read(AUTH, META);
+                check(a.directUpload === true && a.uploadUrl === BACK + '/upload' && !a.storage && mock.valid(4));
+                const h = a.headers;
+                check(h && Object.keys(h).length === SIGNED.length && SIGNED.every(k => typeof h[k] === 'string'));
+                phase = 'upload-direct';
+                check((await read('/upload', form(), 200, h)).video_path === 'mock-only.mp4' && mock.valid(5));
+                phase = 'upload-proxy';
+                check((await read(UPLOAD, form())).video_path === 'mock-only.mp4' && mock.valid(6));
+                out.signedRequests = 6;
+                out.mockUploads = 2;
+              } else {
+                if (mode === 'load') {
+                  phase = 'load';
+                  const ms = [], start = clock();
+                  let failed = 0;
+                  async function measure(fn) {
+                    const t = clock();
+                    try { await fn(); } catch { failed++; }
+                    ms.push(clock() - t);
+                  }
+                  for (let i = 0; i < 240 && clock() - start < 60000; i++) {
+                    const t = clock();
+                    await Promise.all([measure(news), measure(session)]);
+                    const pause = Math.min(250 - (clock()-t), 60000 - (clock()-start));
+                    if (pause > 0) await wait(pause);
+                  }
+                  const seconds = (clock()-start)/1000;
+                  ms.sort((a,b) => a-b);
+                  const pct = f => +ms[Math.ceil(ms.length*f)-1].toFixed(2);
+                  Object.assign(out, { requests: ms.length, failures: failed, seconds: +seconds.toFixed(2),
+                    requestsPerSecond: +(ms.length/seconds).toFixed(2), p50Ms: pct(.5), p95Ms: pct(.95), maxMs: pct(1) });
+                }
+                phase = 'signout';
+                check((await read('/api/auth/sign-out', {})).success === true);
+                phase = 'revocation';
+                // Reuse the pre-signout cookie to verify server-side invalidation.
+                check(await read(SESSION) === null);
+                out.revoked = true;
+                if (mode === 'load') { phase = 'load'; check(out.requests > 0 && out.failures === 0); }
+              }
+              out.ok = true;
+            } catch { out.failedAt = phase; if (phase !== 'load') out.status = status; }
+            finally { if (close) close(); }
+            return out;
+          }
+
+          module.exports = { run };
+          if (!module.parent && (require.main === module || process.argv[1] === '-')) {
+            run(process.env).then(result => {
+              process.stdout.write(JSON.stringify(result) + '\n');
+              if (!result.ok) process.exitCode = 1;
+            }).catch(() => { process.stdout.write('{"ok":false,"failedAt":"runner"}\n'); process.exitCode = 1; });
+          }
+          LAB_EOF
+          cat > lab-assets.cjs <<'LAB_EOF'
+          'use strict';
+          // Runs only inside the network namespace of the fresh fixture.
+          const assert=require('node:assert/strict');
+          const origin='http://127.0.0.1:3107';
+          function paths(text,ext) {
+            const matches=text.match(/\/_next\/static\/[A-Za-z0-9._\/%~()@+-]+(?:\?[A-Za-z0-9=&._-]+)?/g)||[];
+            return [...new Set(matches.filter(p=>p.split('?')[0].endsWith('.'+ext)&&!p.includes('..')&&!/%2[fe]/i.test(p)))];
+          }
+          async function main(get) {
+            const started=performance.now();
+            const page=await get('/');assert.match(page.type,/text\/html/);
+            const ms=performance.now()-started;
+            const logo=await get('/logo.png');assert.equal(logo.data.subarray(1,4).toString(),'PNG');
+            const html=page.data.toString();const js=paths(html,'js'),css=paths(html,'css');
+            assert(js.length&&css.length);
+            const script=await get(js[0]);assert.match(script.type,/javascript/);
+            let all=html;
+            for(const u of css.slice(0,16)){
+              const style=await get(u);assert.match(style.type,/text\/css/);
+              const body=style.data.toString();all+='\n'+body;
+              for(const m of body.matchAll(/url\(["']?(\.\.\/media\/[a-zA-Z0-9._-]+\.woff2)/g)) all+='\n'+new URL(m[1],origin+u).pathname;
+            }
+            const fonts=paths(all,'woff2');assert(fonts.length);
+            for(const path of fonts.slice(0,32)) {
+              const f=await get(path);assert.equal(f.data.subarray(0,4).toString(),'wOF2');
+            }
+            return {ok:true,htmlMs:Math.round(ms),javascript:1,stylesheets:Math.min(css.length,16),fonts:Math.min(fonts.length,32),png:1};
+          }
+          async function api(path) {
+            const u=new URL(path,origin);assert.equal(u.origin,origin);
+            const r=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(10000)});assert.equal(r.status,200);
+            const data=Buffer.from(await r.arrayBuffer());assert(data.length>0);
+            return {type:r.headers.get('content-type')||'',data};
+          }
+          if (process.argv[1]==='-' && process.env.LAB_MODE==='assets') main(api).then(r=>console.log(JSON.stringify(r))).catch(()=>process.exitCode=1);
+          else if (process.argv[2]==='--self-test') {
+            const get=async path=>{
+              const row={'/':['text/html','<link href="/_next/static/css/test.css"><script src="/_next/static/a.js"></script>'],
+                '/logo.png':['image/png','_PNG'],'/_next/static/css/test.css':['text/css','url(../media/font.woff2)'],
+                '/_next/static/a.js':['application/javascript','const a=1;'],'/_next/static/media/font.woff2':['font/woff2','wOF2']};
+              assert(Object.hasOwn(row,path));const [type,b]=row[path];return {type,data:Buffer.from(b)};
+            };
+            (async()=>{assert.equal((await main(get)).fonts,1);
+              for(const fail of ['/logo.png','/_next/static/css/test.css','/_next/static/a.js','/_next/static/media/font.woff2']){
+                await assert.rejects(main(p=>p===fail?Promise.resolve({type:'text/html',data:Buffer.from('bad')}):get(p)));
+              }
+              console.log('PASS synthetic asset graph and four bad-asset cases. No network.');
+            })().catch(()=>{process.exitCode=1});
+          } else process.exitCode=1;
+          LAB_EOF
+          node --check lab-http.cjs
+          node --check lab-assets.cjs
+      - name: Build runner and qualify on loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          cd "$RUNNER_TEMP"
+          cat > qualify.py <<'LAB_EOF'
+          import io,tarfile,hashlib,sys,os,time,re,shutil,socket,subprocess as sp,json,secrets as rng,statistics,tempfile,uuid,atexit,platform
+          from pathlib import Path as P
+          here=P(__file__).resolve().parent
+          node='docker.io/library/node@sha256:aaa4b5baf1ecff3b283486bb1f90405cdda225a3e6f79660d2c559fa510a7292'
+          postgres='docker.io/library/postgres@sha256:6aa6bd489bbef62944648b85f9299f31eb694d1dfb6befee0140e7d6eddfb88f'
+          ctx='fad25c3ab015c807ef5f6f480431bb38ec51ec843b047a978c3347ed1f91ba04'
+          MB=1048576
+          class Gate(RuntimeError):pass
+          def need(flag,msg):
+              if not flag:raise Gate(msg)
+          def digest(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def verify_inputs():
+              need(digest(here/'verified-context.tar')==ctx,'context')
+              spec=json.loads((here/'inputs.json').read_bytes())
+              need(spec['context']==ctx and spec['production_values_verified'] is False,'input record')
+              args=spec['fixture_only']
+              need(len(args)==16 and set(args)==set(spec['public_args']) and all(re.fullmatch(r'NEXT_PUBLIC_[A-Z_0-9]+',k) for k in args),'public input list')
+              need(args['NEXT_PUBLIC_SOCIAL_PUBLISHING']=='false' and all(not args[k] for k in ('NEXT_PUBLIC_POSTHOG_KEY','NEXT_PUBLIC_DATAFAST_WEBSITE_ID','NEXT_PUBLIC_DATAFAST_DOMAIN')),'external integrations')
+              need(args['NEXT_PUBLIC_APP_URL']=='http://127.0.0.1:3107' and args['NEXT_PUBLIC_API_URL']=='http://127.0.0.1:8000','fixture origins')
+              return args
+          def capacity(host,expected,system,machine,avail,free,cpus):
+              need(system=='Linux' and machine=='x86_64','Linux amd64 required')
+              need(host and host==expected and os.environ.get('LAB_PLATFORM')=='github-hosted','standard GitHub VM required')
+              need(avail>=6144*MB and free>=12288*MB and cpus>=2,'resource headroom')
+          def resources():
+              avail=int(next(l.split()[1] for l in P('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))*1024
+              cpus=len(os.sched_getaffinity(0))
+              group=P('/sys/fs/cgroup')/next(l[3:].lstrip('/') for l in P('/proc/self/cgroup').read_text().splitlines() if l.startswith('0::'))
+              while group.is_relative_to('/sys/fs/cgroup'):
+                  if (group/'memory.max').exists():
+                      cap=(group/'memory.max').read_text().strip()
+                      if cap!='max':avail=min(avail,int(cap)-int((group/'memory.current').read_text()))
+                  if (group/'cpu.max').exists():
+                      m,p=(group/'cpu.max').read_text().split()
+                      if m!='max':cpus=min(cpus,int(m)/int(p))
+                  group=group.parent
+              return avail,shutil.disk_usage('/tmp').free,cpus
+          def clock():return time.monotonic()
+          def pct(a,p):return sorted(a)[max(0,int(len(a)*p+.9999)-1)]
+          def cmd(*args,stdin=None,timeout=45,extra=None,require=True):
+              with tempfile.TemporaryFile() as out:
+                  z=sp.run([docker,'--host=unix:///var/run/docker.sock',*args],env=env|(extra or {}),stdin=sp.DEVNULL if stdin is None else None,input=stdin,stdout=out,stderr=sp.DEVNULL,timeout=timeout)
+                  if require and z.returncode:
+                      if args[0]=='run':
+                          out.seek(0)
+                          try:r=json.loads(out.read(4096))
+                          except Exception:r={}
+                          if isinstance(r,dict) and r.get('failedAt') in ('configuration','mock-listen','unauthorized','signup','signin','session','announcements','fonts-fallback','tasks-read','upload-authorization','upload-direct','upload-proxy','load','signout','revocation','runner'):
+                              status=r.get('status',0)
+                              print('Fixture stage',r['failedAt'],'HTTP',status if type(status)==int and 100<=status<600 else 0,flush=True)
+                      raise Gate('Docker '+args[0]+' failed in '+phase)
+                  out.seek(0);return out.read(100000).decode(errors='replace').strip() if z.returncode==0 else None
+          def stage(s):
+              global phase
+              phase=s;print('STEP',s,flush=True)
+          def schema_context(context):
+              # An extra throwaway target exports only a synthetic empty Postgres schema.
+              # The actual runner gets the original, byte-verified public context.
+              suffix=b"""
+          FROM builder AS lab_schema
+          RUN CHECKPOINT_DISABLE=1 DATABASE_URL=postgresql://127.0.0.1/lab /app/node_modules/.bin/prisma migrate diff --from-empty --to-schema-datamodel ./prisma/schema.prisma --script > /tmp/schema.sql && test -s /tmp/schema.sql
+          FROM scratch AS labdb
+          COPY --from=lab_schema /tmp/schema.sql /schema.sql
+          """
+              out=io.BytesIO()
+              with tarfile.open(fileobj=io.BytesIO(context)) as src,tarfile.open(fileobj=out,mode='w',format=tarfile.GNU_FORMAT) as dst:
+                  for item in src:
+                      blob=src.extractfile(item).read()
+                      if item.name=='frontend/Dockerfile':blob+=suffix
+                      item.size=len(blob)
+                      dst.addfile(item,io.BytesIO(blob))
+              return out.getvalue()
+          def build(target,public):
+              need(target in ('runner','builder'),'target')
+              stage('pinned '+target+' build')
+              context=(here/'verified-context.tar').read_bytes()
+              need(hashlib.sha256(context).hexdigest()==ctx,'build context changed')
+              argv=['buildx','build','--quiet','--platform','linux/amd64','--build-context','node:22.23.4-bookworm-slim=docker-image://'+node,'--file','frontend/Dockerfile']
+              for key,value in sorted(public.items()):argv+=['--build-arg',key+'='+value]
+              if target=='builder':
+                  folder=P(t)/'schema'
+                  cmd(*argv,'--target','labdb','--output','type=local,dest='+str(folder),'-',stdin=schema_context(context),timeout=2100)
+                  path=folder/'schema.sql'
+                  need(path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=500000,'schema fixture output')
+                  schema=path.read_text()
+                  need('CREATE TABLE' in schema and 'announcements' in schema and 'users' in schema,'invalid schema fixture')
+                  return schema
+              iid=P(t)/'iid'
+              cmd(*argv,'--target','runner','--load','--iidfile',str(iid),'-',stdin=context,timeout=2100)
+              image=iid.read_text().strip()
+              need(re.fullmatch('sha256:[0-9a-f]{64}',image),'build image ID')
+              return image
+          def check_id(ident):
+              need(re.fullmatch('[0-9a-f]{64}',ident),'unexpected id')
+              label=cmd('inspect','--format','{{ index .Config.Labels "lab.qualification" }}',ident,require=False)
+              need(label==tag,'wrong ID or label')
+          def create(image,net,variables,options=(),command=()):
+              need(net=='none' or net=='container:'+db,'lab network')
+              args=['create','--label','lab.qualification='+tag,'--network',net,'--restart=no','--security-opt','no-new-privileges','--pids-limit=160','--log-driver=none','--cpus=2','--memory=1536m','--memory-swap=1536m',*options]
+              for name in variables:args+=['--env',name]
+              ident=cmd(*args,image,*command,extra=variables)
+              check_id(ident);owned.append(ident)
+              info=json.loads(cmd('inspect','--format','{{json .HostConfig}}',ident))
+              need(not info['Binds'] and not info['PortBindings'] and not info['Privileged'] and info['NetworkMode']==net,'isolation')
+              return ident
+          def launch(ident):
+              check_id(ident);cmd('start',ident)
+          def clean():
+              failed=False
+              for ident in reversed(owned):
+                  try:
+                      check_id(ident)
+                      if cmd('inspect','--format','{{.State.Running}}',ident)=='true':cmd('stop','-t','20',ident,timeout=40)
+                      check_id(ident);cmd('rm',ident)
+                  except Exception:failed=True
+              if failed:raise SystemExit('HOLD lab cleanup failed')
+          def sql(statement):
+              return cmd('exec','-i',db,'psql','-v','ON_ERROR_STOP=1','-U','postgres','-d','lab','-Atq',stdin=statement.encode())
+          def stats_path(ident):
+              pid=int(cmd('inspect','--format','{{.State.Pid}}',ident))
+              need(pid>0,'process stopped')
+              group=next(l[3:].lstrip('/') for l in P('/proc',str(pid),'cgroup').read_text().splitlines() if l.startswith('0::'))
+              need(ident in group and '..' not in group,'unable to attribute cgroup')
+              return P('/sys/fs/cgroup')/group
+          def sample(p):
+              s=dict(l.split() for l in (p/'memory.stat').read_text().splitlines())
+              need(dict(l.split() for l in (p/'memory.events').read_text().splitlines())['oom_kill']=='0','fixture OOM')
+              return dict(anon=int(s['anon'])/MB,file=int(s['file'])/MB,current=int((p/'memory.current').read_text())/MB,peak=int((p/'memory.peak').read_text())/MB)
+          def measure(p,seconds):
+              end=clock()+seconds;seq=[]
+              while True:
+                  seq.append(sample(p))
+                  if clock()>=end:break
+                  time.sleep(min(1,max(0,end-clock())))
+              return dict(samples=len(seq),anon_median=statistics.median(x['anon'] for x in seq),anon_max=max(x['anon'] for x in seq),total_peak=max(x['peak'] for x in seq),last=seq[-1])
+          def readiness():
+              begin=clock()
+              for _ in range(100):
+                  code=cmd('exec',app,'curl','--silent','--max-time','2','-o','/dev/null','--write-out','%{http_code}','http://127.0.0.1:3107/api/auth/get-session',require=False)
+                  if code=='200':return round((clock()-begin)*1000,1)
+                  time.sleep(.2)
+              raise Gate('frontend did not reach health')
+          def require_evidence(val,mode):
+              need(isinstance(val,dict) and val.get('ok') is True,'explicit client success required')
+              if mode=='assets':
+                  need(all(type(val.get(k))==int and val[k]>0 for k in ('javascript','stylesheets','fonts','png')),'asset evidence')
+                  return
+              need(mode in ('first','resume','load') and val.get('mode')==mode and val.get('session') is True and val.get('visible')==1,'session evidence')
+              if mode=='first':
+                  need((val.get('rejections'),val.get('signedRequests'),val.get('mockUploads'))==(4,6,2),'API fixture counters')
+              else:
+                  need(val.get('revoked') is True,'revocation evidence')
+              if mode=='load':
+                  need(type(val.get('requests'))==int and val['requests']>0 and val.get('failures')==0 and 59<=val.get('seconds',0)<=90,'load evidence')
+                  need(all(type(val.get(k)) in (int,float) and 0<=val[k]<100000 for k in ('requestsPerSecond','p50Ms','p95Ms','maxMs')),'latency evidence')
+          def invoke(mode):
+              stage('sibling fixture '+mode)
+              need(mode in ('first','resume','load','assets'),'unknown mode')
+              f='lab-http.cjs' if mode!='assets' else 'lab-assets.cjs'
+              variables={'LAB_MODE':mode}
+              if mode!='assets':variables.update(LAB_PASSWORD=pw,LAB_BACKEND_SECRET=backend)
+              args=['run','--rm','-i','--log-driver=none','--network','container:'+db,'--read-only','--user','1001','--cap-drop=ALL','--security-opt','no-new-privileges','--memory','256m','--cpus=1','--pids-limit=48','--label','lab.qualification='+tag]
+              for name in variables:args+=['-e',name]
+              out=cmd(*args,node,'node','-',extra=variables,stdin=(here/f).read_bytes(),timeout=140)
+              val=json.loads(out)
+              require_evidence(val,mode)
+              # Preserve counters, timings and booleans only.
+              def sanitize(o):
+                  if type(o) in (int,float,bool):return o
+                  if type(o)==dict:return {k:sanitize(v) for k,v in o.items() if re.fullmatch('[a-zA-Z0-9_]{1,40}',k) and type(v) in (dict,int,float,bool)}
+              return sanitize(val)
+          def trial():
+              global db,app,pw,backend,phase
+              public=verify_inputs()
+              need(len(sys.argv)==3 and sys.argv[1]=='--approved-disposable-host','explicit dedicated host required')
+              host=socket.gethostname()
+              need(sys.platform=='linux' and os.environ.get('LAB_PLATFORM')=='github-hosted','runner type')
+              capacity(host,sys.argv[2],platform.system(),platform.machine(),*resources())
+              need(docker is not None and not P('/.dockerenv').exists(),'native isolated Docker host required')
+              need(P('/var/run/docker.sock').is_socket(),'local socket required')
+              need(cmd('ps','-aq')=='','dedicated daemon must be empty')
+              dinfo=json.loads(cmd('info','--format','{{json .}}'))
+              need(dinfo['Name'].lower().split('.')[0]==host.lower().split('.')[0] and dinfo.get('Swarm',{}).get('LocalNodeState')=='inactive','daemon locality')
+              need(shutil.disk_usage(dinfo['DockerRootDir']).free>=12288*MB,'docker disk headroom')
+              stage('source, capacity and local daemon gates passed')
+              # Only public pinned base and disposable test DB. No production dependency endpoints.
+              for base in (node,postgres):cmd('pull','--platform','linux/amd64',base,timeout=360)
+              builder=build('builder',public)
+              runner=build('runner',public)
+              need(cmd('image','inspect','--format','{{.Config.User}} {{json .Config.Cmd}}',runner)=='nextjs ["node","server.js"]','bad runner')
+              print('PASS pinned production runner configuration',flush=True)
+              stage('create fresh loopback-only relational fixture')
+              p=rng.token_hex(24);pw=rng.token_hex(24);backend=rng.token_hex(32)
+              url='postgresql://postgres:'+p+'@127.0.0.1:5432/lab'
+              db=create(postgres,'none',{'POSTGRES_DB':'lab','PGDATA':'/var/lib/postgresql/data/lab','POSTGRES_PASSWORD':p},['--tmpfs','/var/lib/postgresql/data:rw,size=512m'])
+              launch(db)
+              for _ in range(90):
+                  if cmd('exec',db,'pg_isready','-h','127.0.0.1','-U','postgres','-d','lab',require=False) is not None:break
+                  time.sleep(.5)
+              else:raise Gate('DB fixture not ready')
+              need(sql('select current_database()')=='lab','unexpected database')
+              stage('load Prisma schema into isolated database')
+              sql(builder)
+              sql("""INSERT INTO announcements (id,title,description,href,action,is_published,published_at)
+              VALUES ('1','lab-visible','local','/','test',true,now()-interval '1 hour'),
+                     ('2','lab-future','local','/','test',true,now()+interval '1 day'),
+                     ('3','lab-private','local','/','test',false,now());""")
+              settings=dict(public,NODE_ENV='production',HOSTNAME='127.0.0.1',PORT='3107',DATABASE_URL=url,BETTER_AUTH_URL=public['NEXT_PUBLIC_APP_URL'],BETTER_AUTH_TRUSTED_ORIGINS=public['NEXT_PUBLIC_APP_URL'],BETTER_AUTH_SECRET=rng.token_hex(32),BACKEND_AUTH_SECRET=backend,BACKEND_INTERNAL_URL=public['NEXT_PUBLIC_API_URL'],DISABLE_SIGN_UP='false',NEXT_TELEMETRY_DISABLED='1')
+              app=create(runner,'container:'+db,settings,['--cap-drop=ALL'])
+              need(cmd('inspect','--format','{{len .Mounts}}',app)=='0','unexpected mount')
+              stage('cold startup')
+              start=clock();launch(app);readiness()
+              result={'cold_ready_ms':round((clock()-start)*1000,1),'cold_cgroup_MiB':sample(stats_path(app)),'production_approval':False}
+              cmd('exec',app,'node','-e',"""const fs=require('fs');for(const f of ['server.js','.next/BUILD_ID','public/logo.png','.next/static','src/generated/prisma',process.env.PRISMA_QUERY_ENGINE_LIBRARY])fs.accessSync(f,fs.constants.R_OK);if(process.getuid()!==1001||process.env.NODE_ENV!=='production'||process.version!=='v22.23.4')process.exit(1)""")
+              print('Cold ready ms',result['cold_ready_ms'],flush=True)
+              result['assets']=invoke('assets');result['first']=invoke('first')
+              checksql='SELECT count(*) FROM users u JOIN account a ON a."userId"=u.id WHERE a."providerId"=\'credential\';'
+              need(sql(checksql)=='1','auth account relation')
+              result['first_cgroup_MiB']=sample(stats_path(app))
+              cmd('stop','-t','20',app)
+              need(cmd('inspect','--format','{{.State.OOMKilled}}',app)=='false','OOM at restart')
+              start=clock();launch(app);readiness()
+              result['reopen_ms']=round((clock()-start)*1000,1)
+              result['resume']=invoke('resume');need(sql(checksql)=='1','authentication persistence')
+              path=stats_path(app);result['initial_idle']=measure(path,60);result['cycles']=[]
+              import concurrent.futures
+              for i in range(3):
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                      job=pool.submit(invoke,'load')
+                      series=[]
+                      while not job.done():
+                          series.append(sample(path));time.sleep(.25)
+                      metrics=job.result()
+                  need(len(series)>=180,'insufficient sustained samples')
+                  cycle=dict(test=metrics,active_anon_max=max(x['anon'] for x in series),active_anon_p95=pct([x['anon'] for x in series],.95),idle=measure(path,60))
+                  result['cycles'].append(cycle)
+              stage('30 minute idle recovery')
+              result['final_idle']=measure(path,1800)
+              result['idle_gate']=all(v['anon_max']<=830 for v in [result['initial_idle'],result['final_idle']]+[q['idle'] for q in result['cycles']])
+              result['drift_MiB']=result['final_idle']['anon_median']-result['initial_idle']['anon_median']
+              need(cmd('inspect','--format','{{.RestartCount}}',app)=='0','unexpected restart')
+              print(json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
+              need(result['idle_gate'],'idle anonymous exceeds 830 MiB')
+              stage('idle and functional gates passed')
+          if __name__=='__main__':
+              phase='preflight';owned=[];db=None
+              docker=shutil.which('docker')
+              tag=uuid.uuid4().hex
+              with tempfile.TemporaryDirectory(prefix='frontend-lab-') as t:
+                  env=dict(PATH='/usr/local/bin:/usr/bin:/bin',HOME=t,DOCKER_CONFIG=t,DOCKER_BUILDKIT='1')
+                  try:trial()
+                  except Exception as exc:
+                      print('HOLD',phase,type(exc).__name__,str(exc)[:130] if isinstance(exc,Gate) else 'redacted',file=sys.stderr)
+                      sys.exit(1)
+                  finally:clean()
+                  print('PASS synthetic frontend qualification and cleanup. No deployment.')
+          LAB_EOF
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LAB_PLATFORM=github-hosted python3 -IB qualify.py --approved-disposable-host "$(hostname)"
