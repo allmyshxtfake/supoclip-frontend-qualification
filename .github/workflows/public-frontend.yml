@@ -16,7 +16,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.name == 'supoclip-frontend-qualification' &&
       github.event.repository.fork == false &&
-      github.run_number == '1' &&
+      github.run_number == '2' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
@@ -387,8 +387,11 @@ jobs:
           def pct(a,p):return sorted(a)[max(0,int(len(a)*p+.9999)-1)]
           def cmd(*args,stdin=None,timeout=45,extra=None,require=True):
               with tempfile.TemporaryFile() as out:
-                  z=sp.run([docker,'--host=unix:///var/run/docker.sock',*args],env=env|(extra or {}),stdin=sp.DEVNULL if stdin is None else None,input=stdin,stdout=out,stderr=sp.DEVNULL,timeout=timeout)
+                  z=sp.run([docker,'--host=unix:///var/run/docker.sock',*args],env=env|(extra or {}),stdin=sp.DEVNULL if stdin is None else None,input=stdin,stdout=out,stderr=sp.PIPE if args[0]=='exec' and 'psql' in args else sp.DEVNULL,timeout=timeout)
                   if require and z.returncode:
+                      if z.stderr:
+                          state=re.search(rb'(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})(?:\s|$)',z.stderr)
+                          print('SQLSTATE',state[1].decode('ascii') if state else 'unavailable',flush=True)
                       if args[0]=='run':
                           out.seek(0)
                           try:r=json.loads(out.read(4096))
@@ -463,7 +466,7 @@ jobs:
                   except Exception:failed=True
               if failed:raise SystemExit('HOLD lab cleanup failed')
           def sql(statement):
-              return cmd('exec','-i',db,'psql','-v','ON_ERROR_STOP=1','-U','postgres','-d','lab','-Atq',stdin=statement.encode())
+              return cmd('exec','-i',db,'psql','-X','-v','VERBOSITY=sqlstate','-v','ON_ERROR_STOP=1','-U','postgres','-d','lab','-Atq',stdin=statement.encode())
           def stats_path(ident):
               pid=int(cmd('inspect','--format','{{.State.Pid}}',ident))
               need(pid>0,'process stopped')
@@ -547,12 +550,20 @@ jobs:
                   time.sleep(.5)
               else:raise Gate('DB fixture not ready')
               need(sql('select current_database()')=='lab','unexpected database')
+              stage('prepare fixture UUID dependency')
+              sql('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";')
+              need(sql("SELECT to_regprocedure('public.uuid_generate_v4()') IS NOT NULL;")=='t','fixture UUID function')
               stage('load Prisma schema into isolated database')
               sql(builder)
+              stage('verify UUID defaults')
+              need(sql("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND column_default LIKE '%uuid_generate_v4%';")=='3','UUID defaults')
+              stage('insert synthetic announcements')
               sql("""INSERT INTO announcements (id,title,description,href,action,is_published,published_at)
               VALUES ('1','lab-visible','local','/','test',true,now()-interval '1 hour'),
                      ('2','lab-future','local','/','test',true,now()+interval '1 day'),
                      ('3','lab-private','local','/','test',false,now());""")
+              stage('check synthetic announcement visibility')
+              need(sql("SELECT title FROM announcements WHERE is_published AND published_at<=now();")=='lab-visible','announcement fixture')
               settings=dict(public,NODE_ENV='production',HOSTNAME='127.0.0.1',PORT='3107',DATABASE_URL=url,BETTER_AUTH_URL=public['NEXT_PUBLIC_APP_URL'],BETTER_AUTH_TRUSTED_ORIGINS=public['NEXT_PUBLIC_APP_URL'],BETTER_AUTH_SECRET=rng.token_hex(32),BACKEND_AUTH_SECRET=backend,BACKEND_INTERNAL_URL=public['NEXT_PUBLIC_API_URL'],DISABLE_SIGN_UP='false',NEXT_TELEMETRY_DISABLED='1')
               app=create(runner,'container:'+db,settings,['--cap-drop=ALL'])
               need(cmd('inspect','--format','{{len .Mounts}}',app)=='0','unexpected mount')
