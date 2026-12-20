@@ -16,7 +16,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.name == 'supoclip-frontend-qualification' &&
       github.event.repository.fork == false &&
-      github.run_number == '2' &&
+      github.run_number == '3' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
@@ -75,6 +75,146 @@ jobs:
                   sys.exit(1)
           LAB_EOF
           env -i PATH=/usr/local/bin:/usr/bin:/bin LAB_PLATFORM=github-hosted python3 -IB public-source.py
+          cat > qualify.py <<'LAB_EOF'
+          import io,tarfile,hashlib,sys,os,time,re,shutil,socket,subprocess as sp,json,secrets as rng,statistics,tempfile,uuid,atexit,platform
+          from pathlib import Path as P
+          here=P(__file__).resolve().parent
+          node='docker.io/library/node@sha256:aaa4b5baf1ecff3b283486bb1f90405cdda225a3e6f79660d2c559fa510a7292'
+          postgres='docker.io/library/postgres@sha256:6aa6bd489bbef62944648b85f9299f31eb694d1dfb6befee0140e7d6eddfb88f'
+          ctx='fad25c3ab015c807ef5f6f480431bb38ec51ec843b047a978c3347ed1f91ba04'
+          MB=1048576
+          class Gate(RuntimeError):pass
+          def need(flag,msg):
+              if not flag:raise Gate(msg)
+          def digest(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def verify_inputs():
+              need(digest(here/'verified-context.tar')==ctx,'context')
+              spec=json.loads((here/'inputs.json').read_bytes())
+              need(spec['context']==ctx and spec['production_values_verified'] is False,'input record')
+              args=spec['fixture_only']
+              need(len(args)==16 and set(args)==set(spec['public_args']) and all(re.fullmatch(r'NEXT_PUBLIC_[A-Z_0-9]+',k) for k in args),'public input list')
+              need(args['NEXT_PUBLIC_SOCIAL_PUBLISHING']=='false' and all(not args[k] for k in ('NEXT_PUBLIC_POSTHOG_KEY','NEXT_PUBLIC_DATAFAST_WEBSITE_ID','NEXT_PUBLIC_DATAFAST_DOMAIN')),'external integrations')
+              need(args['NEXT_PUBLIC_APP_URL']=='http://127.0.0.1:3107' and args['NEXT_PUBLIC_API_URL']=='http://127.0.0.1:8000','fixture origins')
+              return args
+          def capacity(host,expected,system,machine,avail,free,cpus):
+              need(system=='Linux' and machine=='x86_64','Linux amd64 required')
+              need(host and host==expected and os.environ.get('LAB_PLATFORM')=='github-hosted','standard GitHub VM required')
+              need(avail>=6144*MB and free>=12288*MB and cpus>=2,'resource headroom')
+          def resources():
+              avail=int(next(l.split()[1] for l in P('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))*1024
+              cpus=len(os.sched_getaffinity(0))
+              group=P('/sys/fs/cgroup')/next(l[3:].lstrip('/') for l in P('/proc/self/cgroup').read_text().splitlines() if l.startswith('0::'))
+              while group.is_relative_to('/sys/fs/cgroup'):
+                  if (group/'memory.max').exists():
+                      cap=(group/'memory.max').read_text().strip()
+                      if cap!='max':avail=min(avail,int(cap)-int((group/'memory.current').read_text()))
+                  if (group/'cpu.max').exists():
+                      m,p=(group/'cpu.max').read_text().split()
+                      if m!='max':cpus=min(cpus,int(m)/int(p))
+                  group=group.parent
+              return avail,shutil.disk_usage('/tmp').free,cpus
+          def clock():return time.monotonic()
+          def pct(a,p):return sorted(a)[max(0,int(len(a)*p+.9999)-1)]
+          def cmd(*args,stdin=None,timeout=45,extra=None,require=True):
+              with tempfile.TemporaryFile() as out:
+                  z=sp.run([docker,'--host=unix:///var/run/docker.sock',*args],env=env|(extra or {}),stdin=sp.DEVNULL if stdin is None else None,input=stdin,stdout=out,stderr=sp.PIPE if args[0]=='exec' and 'psql' in args else sp.DEVNULL,timeout=timeout)
+                  if require and z.returncode:
+                      if z.stderr:
+                          state=re.search(rb'(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})(?:\s|$)',z.stderr)
+                          print('SQLSTATE',state[1].decode('ascii') if state else 'unavailable',flush=True)
+                      if args[0]=='run':
+                          out.seek(0)
+                          try:r=json.loads(out.read(16384))
+                          except Exception:r={}
+                          if isinstance(r,dict):emit('client_failure',safe(r))
+                          if isinstance(r,dict) and r.get('failedAt') in ('configuration','mock-listen','unauthorized','signup','signin','session','announcements','fonts-fallback','tasks-read','upload-authorization','upload-direct','upload-proxy','load','signout','revocation','runner'):
+                              status=r.get('status',0)
+                              print('Fixture stage',r['failedAt'],'HTTP',status if type(status)==int and 100<=status<600 else 0,flush=True)
+                      raise Gate('Docker '+args[0]+' failed in '+phase)
+                  out.seek(0);return out.read(100000).decode(errors='replace').strip() if z.returncode==0 else None
+          def stage(s):
+              global phase
+              phase=s;print('STEP',s,flush=True)
+          def schema_context(context):
+              # An extra throwaway target exports only a synthetic empty Postgres schema.
+              # The actual runner gets the original, byte-verified public context.
+              suffix=b"""
+          FROM builder AS lab_schema
+          RUN CHECKPOINT_DISABLE=1 DATABASE_URL=postgresql://127.0.0.1/lab /app/node_modules/.bin/prisma migrate diff --from-empty --to-schema-datamodel ./prisma/schema.prisma --script > /tmp/schema.sql && test -s /tmp/schema.sql
+          FROM scratch AS labdb
+          COPY --from=lab_schema /tmp/schema.sql /schema.sql
+          """
+              out=io.BytesIO()
+              with tarfile.open(fileobj=io.BytesIO(context)) as src,tarfile.open(fileobj=out,mode='w',format=tarfile.GNU_FORMAT) as dst:
+                  for item in src:
+                      blob=src.extractfile(item).read()
+                      if item.name=='frontend/Dockerfile':blob+=suffix
+                      item.size=len(blob)
+                      dst.addfile(item,io.BytesIO(blob))
+              return out.getvalue()
+          def build(target,public):
+              need(target in ('runner','builder'),'target')
+              stage('pinned '+target+' build')
+              context=(here/'verified-context.tar').read_bytes()
+              need(hashlib.sha256(context).hexdigest()==ctx,'build context changed')
+              argv=['buildx','build','--quiet','--platform','linux/amd64','--build-context','node:22.23.4-bookworm-slim=docker-image://'+node,'--file','frontend/Dockerfile']
+              for key,value in sorted(public.items()):argv+=['--build-arg',key+'='+value]
+              if target=='builder':
+                  folder=P(t)/'schema'
+                  cmd(*argv,'--target','labdb','--output','type=local,dest='+str(folder),'-',stdin=schema_context(context),timeout=2100)
+                  path=folder/'schema.sql'
+                  need(path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=500000,'schema fixture output')
+                  schema=path.read_text()
+                  need('CREATE TABLE' in schema and 'announcements' in schema and 'users' in schema,'invalid schema fixture')
+                  return schema
+              iid=P(t)/'iid'
+              cmd(*argv,'--target','runner','--load','--iidfile',str(iid),'-',stdin=context,timeout=2100)
+              image=iid.read_text().strip()
+              need(re.fullmatch('sha256:[0-9a-f]{64}',image),'build image ID')
+              return image
+          def check_id(ident):
+              need(re.fullmatch('[0-9a-f]{64}',ident),'unexpected id')
+              label=cmd('inspect','--format','{{ index .Config.Labels "lab.qualification" }}',ident,require=False)
+              need(label==tag,'wrong ID or label')
+          def create(image,net,variables,options=(),command=()):
+              need(net=='none' or net=='container:'+db,'lab network')
+              args=['create','--label','lab.qualification='+tag,'--network',net,'--restart=no','--security-opt','no-new-privileges','--pids-limit=160','--log-driver=none','--cpus=2','--memory=1536m','--memory-swap=1536m',*options]
+              for name in variables:args+=['--env',name]
+              ident=cmd(*args,image,*command,extra=variables)
+              check_id(ident);owned.append(ident)
+              info=json.loads(cmd('inspect','--format','{{json .HostConfig}}',ident))
+              need(not info['Binds'] and not info['PortBindings'] and not info['Privileged'] and info['NetworkMode']==net,'isolation')
+              return ident
+          def launch(ident):
+              check_id(ident);cmd('start',ident)
+          def clean():
+              failed=False
+              for ident in reversed(owned):
+                  try:
+                      check_id(ident)
+                      if cmd('inspect','--format','{{.State.Running}}',ident)=='true':cmd('stop','-t','20',ident,timeout=40)
+                      check_id(ident);cmd('rm',ident)
+                  except Exception:failed=True
+              if failed:raise SystemExit('HOLD lab cleanup failed')
+          def sql(statement):
+              return cmd('exec','-i',db,'psql','-X','-v','VERBOSITY=sqlstate','-v','ON_ERROR_STOP=1','-U','postgres','-d','lab','-Atq',stdin=statement.encode())
+          def stats_path(ident):
+              pid=int(cmd('inspect','--format','{{.State.Pid}}',ident))
+              need(pid>0,'process stopped')
+              group=next(l[3:].lstrip('/') for l in P('/proc',str(pid),'cgroup').read_text().splitlines() if l.startswith('0::'))
+              need(ident in group and '..' not in group,'unable to attribute cgroup')
+              return P('/sys/fs/cgroup')/group
+          def sample(p):
+              s=dict(l.split() for l in (p/'memory.stat').read_text().splitlines())
+              need(dict(l.split() for l in (p/'memory.events').read_text().splitlines())['oom_kill']=='0','fixture OOM')
+              return dict(anon=int(s['anon'])/MB,file=int(s['file'])/MB,current=int((p/'memory.current').read_text())/MB,peak=int((p/'memory.peak').read_text())/MB)
+          def emit(k,d):
+              print('METRIC',k,json.dumps(d,allow_nan=False,separators=(',',':')),flush=True)
+          def safe(o):
+              if type(o) in (int,float,bool):return o
+              if type(o)==dict:return {k:safe(v) for k,v in o.items() if re.fullmatch('[a-zA-Z0-9_]{1,40}',k) and type(v) in (dict,int,float,bool)}
+          LAB_EOF
       - name: Prepare isolated synthetic probes
         shell: bash
         run: |
@@ -162,27 +302,44 @@ jobs:
             let phase = 'configuration', status = 0, cookie = '', uid = '', close;
             const mode = env.LAB_MODE, password = env.LAB_PASSWORD, secret = env.LAB_BACKEND_SECRET;
             const out = { ok: false, mode: 'invalid' };
+            const STATUS='/api/service-status/video-downloads';
+            const names={[NEWS]:'announcements',[STATUS]:'status',[SESSION]:'session',[FONTS]:'fonts',[TASKS]:'tasks',[AUTH]:'authorize',[UPLOAD]:'proxy','/upload':'direct','/api/auth/sign-up/email':'signup','/api/auth/sign-in/email':'signin','/api/auth/sign-out':'signout'};
+            const ep=out.endpoints={};
+            let last=-Infinity,gap=Infinity;
+            async function until(t){while(clock()<t)await wait(Math.ceil(t-clock()));}
             async function read(path, body, expected = 200, direct = null) {
               const headers = direct || { origin: FRONT, 'x-trace-id': TRACE, ...(cookie && { cookie }) };
               if (body !== undefined && !(body instanceof FormData)) {
                 headers['content-type'] = 'application/json';
                 body = JSON.stringify(body);
               }
+              const name=phase==='revocation'?'revocation':names[path]; check(name);
+              const e=ep[name]??={calls:0,errors:0,codes:{}};
+              if(path===SESSION){
+                await until(last+1001);
+                const at=clock();gap=Math.min(gap,at-last);last=at;
+              }
+              e.calls++;
+              let code=0;
+              try {
               status = 0;
               const r = await wire((direct ? BACK : FRONT) + path, {
                 method: body === undefined ? 'GET' : 'POST', headers, body,
                 signal: AbortSignal.timeout(5000), redirect: 'error'
               });
+              code=r.status;
               status = r.status;
               check(status === expected && !r.redirected);
               if (path === '/api/auth/sign-up/email' || path === '/api/auth/sign-in/email') {
                 cookie = r.headers.getSetCookie().map(v => v.split(';')[0]).join('; ');
                 check(cookie.length > 0);
               }
-              if (path === NEWS) check(r.headers.get('cache-control')?.includes('no-store'));
+              if (path === NEWS || path === STATUS) check(r.headers.get('cache-control')?.includes('no-store'));
               if (expected === 200 && (path === TASKS || path === UPLOAD))
                 check(r.headers.get('x-trace-id') === TRACE);
-              return r.json();
+              return await r.json();
+              } catch(err){e.errors++;throw err;}
+              finally {e.codes[code]=(e.codes[code]||0)+1;}
             }
             async function session() {
               const body = await read(SESSION);
@@ -191,6 +348,10 @@ jobs:
             async function news() {
               const a = (await read(NEWS)).announcements;
               check(Array.isArray(a) && a.length === 1 && a[0].title === 'lab-visible');
+            }
+            async function component(){
+              const c=(await read(STATUS)).component;
+              check(c?.status==='operational'&&c.headline==='lab-status'&&Number.isFinite(Date.parse(c.updatedAt)));
             }
             try {
               check(['first', 'resume', 'load'].includes(mode));
@@ -215,12 +376,14 @@ jobs:
               uid = login?.user?.id;
               check(typeof uid === 'string' && uid.length > 0);
               mock.identify(uid);
+              if(mode!=='load'){
               phase = 'session';
               await session();
               out.session = true;
               phase = 'announcements';
               await news();
               out.visible = 1;
+              }
               if (mode === 'first') {
                 phase = 'fonts-fallback';
                 check((await read(FONTS)).fonts?.[0] === 'lab-font' && mock.valid(2));
@@ -248,12 +411,15 @@ jobs:
                     try { await fn(); } catch { failed++; }
                     ms.push(clock() - t);
                   }
-                  for (let i = 0; i < 240 && clock() - start < 60000; i++) {
-                    const t = clock();
-                    await Promise.all([measure(news), measure(session)]);
-                    const pause = Math.min(250 - (clock()-t), 60000 - (clock()-start));
-                    if (pause > 0) await wait(pause);
+                  for(let i=0;i<240 && clock()-start<60000;i++){
+                    const t=clock();
+                    const batch=[measure(news),measure(component)];
+                    if(i%4===0)batch.push(measure(session));
+                    await Promise.all(batch);
+                    await until(Math.min(t+250,start+60000));
                   }
+                  const sessionReads=ep.session.calls,appReads=ep.status.calls+ep.announcements.calls;
+                  Object.assign(out,{sessionReads,appReads,minGapMs:Math.floor(gap),session:!failed,visible:!failed?1:0});
                   const seconds = (clock()-start)/1000;
                   ms.sort((a,b) => a-b);
                   const pct = f => +ms[Math.ceil(ms.length*f)-1].toFixed(2);
@@ -262,10 +428,12 @@ jobs:
                 }
                 phase = 'signout';
                 check((await read('/api/auth/sign-out', {})).success === true);
+                if(mode==='resume'){
                 phase = 'revocation';
                 // Reuse the pre-signout cookie to verify server-side invalidation.
                 check(await read(SESSION) === null);
                 out.revoked = true;
+                }
                 if (mode === 'load') { phase = 'load'; check(out.requests > 0 && out.failures === 0); }
               }
               out.ok = true;
@@ -311,13 +479,20 @@ jobs:
             }
             return {ok:true,htmlMs:Math.round(ms),javascript:1,stylesheets:Math.min(css.length,16),fonts:Math.min(fonts.length,32),png:1};
           }
+          const endpoints={};
           async function api(path) {
             const u=new URL(path,origin);assert.equal(u.origin,origin);
-            const r=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(10000)});assert.equal(r.status,200);
+            const name=path==='/'?'html':path==='/logo.png'?'logo':path.split('?')[0].endsWith('.woff2')?'font':path.split('?')[0].endsWith('.css')?'css':'js';
+            const e=endpoints[name]??={calls:0,errors:0,codes:{}};
+            let code=0;e.calls++;
+            try {
+            const r=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(10000)});code=r.status;assert.equal(code,200);
             const data=Buffer.from(await r.arrayBuffer());assert(data.length>0);
             return {type:r.headers.get('content-type')||'',data};
+            }catch(err){e.errors++;throw err;}
+            finally{e.codes[code]=(e.codes[code]||0)+1;}
           }
-          if (process.argv[1]==='-' && process.env.LAB_MODE==='assets') main(api).then(r=>console.log(JSON.stringify(r))).catch(()=>process.exitCode=1);
+          if(process.argv[1]==='-'&&process.env.LAB_MODE==='assets')main(api).then(r=>console.log(JSON.stringify({...r,endpoints}))).catch(()=>{console.log(JSON.stringify({ok:false,endpoints}));process.exitCode=1});
           else if (process.argv[2]==='--self-test') {
             const get=async path=>{
               const row={'/':['text/html','<link href="/_next/static/css/test.css"><script src="/_next/static/a.js"></script>'],
@@ -344,164 +519,42 @@ jobs:
           test "$RUNNER_OS" = Linux
           test "$RUNNER_ARCH" = X64
           cd "$RUNNER_TEMP"
-          cat > qualify.py <<'LAB_EOF'
-          import io,tarfile,hashlib,sys,os,time,re,shutil,socket,subprocess as sp,json,secrets as rng,statistics,tempfile,uuid,atexit,platform
-          from pathlib import Path as P
-          here=P(__file__).resolve().parent
-          node='docker.io/library/node@sha256:aaa4b5baf1ecff3b283486bb1f90405cdda225a3e6f79660d2c559fa510a7292'
-          postgres='docker.io/library/postgres@sha256:6aa6bd489bbef62944648b85f9299f31eb694d1dfb6befee0140e7d6eddfb88f'
-          ctx='fad25c3ab015c807ef5f6f480431bb38ec51ec843b047a978c3347ed1f91ba04'
-          MB=1048576
-          class Gate(RuntimeError):pass
-          def need(flag,msg):
-              if not flag:raise Gate(msg)
-          def digest(p):
-              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
-          def verify_inputs():
-              need(digest(here/'verified-context.tar')==ctx,'context')
-              spec=json.loads((here/'inputs.json').read_bytes())
-              need(spec['context']==ctx and spec['production_values_verified'] is False,'input record')
-              args=spec['fixture_only']
-              need(len(args)==16 and set(args)==set(spec['public_args']) and all(re.fullmatch(r'NEXT_PUBLIC_[A-Z_0-9]+',k) for k in args),'public input list')
-              need(args['NEXT_PUBLIC_SOCIAL_PUBLISHING']=='false' and all(not args[k] for k in ('NEXT_PUBLIC_POSTHOG_KEY','NEXT_PUBLIC_DATAFAST_WEBSITE_ID','NEXT_PUBLIC_DATAFAST_DOMAIN')),'external integrations')
-              need(args['NEXT_PUBLIC_APP_URL']=='http://127.0.0.1:3107' and args['NEXT_PUBLIC_API_URL']=='http://127.0.0.1:8000','fixture origins')
-              return args
-          def capacity(host,expected,system,machine,avail,free,cpus):
-              need(system=='Linux' and machine=='x86_64','Linux amd64 required')
-              need(host and host==expected and os.environ.get('LAB_PLATFORM')=='github-hosted','standard GitHub VM required')
-              need(avail>=6144*MB and free>=12288*MB and cpus>=2,'resource headroom')
-          def resources():
-              avail=int(next(l.split()[1] for l in P('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))*1024
-              cpus=len(os.sched_getaffinity(0))
-              group=P('/sys/fs/cgroup')/next(l[3:].lstrip('/') for l in P('/proc/self/cgroup').read_text().splitlines() if l.startswith('0::'))
-              while group.is_relative_to('/sys/fs/cgroup'):
-                  if (group/'memory.max').exists():
-                      cap=(group/'memory.max').read_text().strip()
-                      if cap!='max':avail=min(avail,int(cap)-int((group/'memory.current').read_text()))
-                  if (group/'cpu.max').exists():
-                      m,p=(group/'cpu.max').read_text().split()
-                      if m!='max':cpus=min(cpus,int(m)/int(p))
-                  group=group.parent
-              return avail,shutil.disk_usage('/tmp').free,cpus
-          def clock():return time.monotonic()
-          def pct(a,p):return sorted(a)[max(0,int(len(a)*p+.9999)-1)]
-          def cmd(*args,stdin=None,timeout=45,extra=None,require=True):
-              with tempfile.TemporaryFile() as out:
-                  z=sp.run([docker,'--host=unix:///var/run/docker.sock',*args],env=env|(extra or {}),stdin=sp.DEVNULL if stdin is None else None,input=stdin,stdout=out,stderr=sp.PIPE if args[0]=='exec' and 'psql' in args else sp.DEVNULL,timeout=timeout)
-                  if require and z.returncode:
-                      if z.stderr:
-                          state=re.search(rb'(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})(?:\s|$)',z.stderr)
-                          print('SQLSTATE',state[1].decode('ascii') if state else 'unavailable',flush=True)
-                      if args[0]=='run':
-                          out.seek(0)
-                          try:r=json.loads(out.read(4096))
-                          except Exception:r={}
-                          if isinstance(r,dict) and r.get('failedAt') in ('configuration','mock-listen','unauthorized','signup','signin','session','announcements','fonts-fallback','tasks-read','upload-authorization','upload-direct','upload-proxy','load','signout','revocation','runner'):
-                              status=r.get('status',0)
-                              print('Fixture stage',r['failedAt'],'HTTP',status if type(status)==int and 100<=status<600 else 0,flush=True)
-                      raise Gate('Docker '+args[0]+' failed in '+phase)
-                  out.seek(0);return out.read(100000).decode(errors='replace').strip() if z.returncode==0 else None
-          def stage(s):
-              global phase
-              phase=s;print('STEP',s,flush=True)
-          def schema_context(context):
-              # An extra throwaway target exports only a synthetic empty Postgres schema.
-              # The actual runner gets the original, byte-verified public context.
-              suffix=b"""
-          FROM builder AS lab_schema
-          RUN CHECKPOINT_DISABLE=1 DATABASE_URL=postgresql://127.0.0.1/lab /app/node_modules/.bin/prisma migrate diff --from-empty --to-schema-datamodel ./prisma/schema.prisma --script > /tmp/schema.sql && test -s /tmp/schema.sql
-          FROM scratch AS labdb
-          COPY --from=lab_schema /tmp/schema.sql /schema.sql
-          """
-              out=io.BytesIO()
-              with tarfile.open(fileobj=io.BytesIO(context)) as src,tarfile.open(fileobj=out,mode='w',format=tarfile.GNU_FORMAT) as dst:
-                  for item in src:
-                      blob=src.extractfile(item).read()
-                      if item.name=='frontend/Dockerfile':blob+=suffix
-                      item.size=len(blob)
-                      dst.addfile(item,io.BytesIO(blob))
-              return out.getvalue()
-          def build(target,public):
-              need(target in ('runner','builder'),'target')
-              stage('pinned '+target+' build')
-              context=(here/'verified-context.tar').read_bytes()
-              need(hashlib.sha256(context).hexdigest()==ctx,'build context changed')
-              argv=['buildx','build','--quiet','--platform','linux/amd64','--build-context','node:22.23.4-bookworm-slim=docker-image://'+node,'--file','frontend/Dockerfile']
-              for key,value in sorted(public.items()):argv+=['--build-arg',key+'='+value]
-              if target=='builder':
-                  folder=P(t)/'schema'
-                  cmd(*argv,'--target','labdb','--output','type=local,dest='+str(folder),'-',stdin=schema_context(context),timeout=2100)
-                  path=folder/'schema.sql'
-                  need(path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=500000,'schema fixture output')
-                  schema=path.read_text()
-                  need('CREATE TABLE' in schema and 'announcements' in schema and 'users' in schema,'invalid schema fixture')
-                  return schema
-              iid=P(t)/'iid'
-              cmd(*argv,'--target','runner','--load','--iidfile',str(iid),'-',stdin=context,timeout=2100)
-              image=iid.read_text().strip()
-              need(re.fullmatch('sha256:[0-9a-f]{64}',image),'build image ID')
-              return image
-          def check_id(ident):
-              need(re.fullmatch('[0-9a-f]{64}',ident),'unexpected id')
-              label=cmd('inspect','--format','{{ index .Config.Labels "lab.qualification" }}',ident,require=False)
-              need(label==tag,'wrong ID or label')
-          def create(image,net,variables,options=(),command=()):
-              need(net=='none' or net=='container:'+db,'lab network')
-              args=['create','--label','lab.qualification='+tag,'--network',net,'--restart=no','--security-opt','no-new-privileges','--pids-limit=160','--log-driver=none','--cpus=2','--memory=1536m','--memory-swap=1536m',*options]
-              for name in variables:args+=['--env',name]
-              ident=cmd(*args,image,*command,extra=variables)
-              check_id(ident);owned.append(ident)
-              info=json.loads(cmd('inspect','--format','{{json .HostConfig}}',ident))
-              need(not info['Binds'] and not info['PortBindings'] and not info['Privileged'] and info['NetworkMode']==net,'isolation')
-              return ident
-          def launch(ident):
-              check_id(ident);cmd('start',ident)
-          def clean():
-              failed=False
-              for ident in reversed(owned):
-                  try:
-                      check_id(ident)
-                      if cmd('inspect','--format','{{.State.Running}}',ident)=='true':cmd('stop','-t','20',ident,timeout=40)
-                      check_id(ident);cmd('rm',ident)
-                  except Exception:failed=True
-              if failed:raise SystemExit('HOLD lab cleanup failed')
-          def sql(statement):
-              return cmd('exec','-i',db,'psql','-X','-v','VERBOSITY=sqlstate','-v','ON_ERROR_STOP=1','-U','postgres','-d','lab','-Atq',stdin=statement.encode())
-          def stats_path(ident):
-              pid=int(cmd('inspect','--format','{{.State.Pid}}',ident))
-              need(pid>0,'process stopped')
-              group=next(l[3:].lstrip('/') for l in P('/proc',str(pid),'cgroup').read_text().splitlines() if l.startswith('0::'))
-              need(ident in group and '..' not in group,'unable to attribute cgroup')
-              return P('/sys/fs/cgroup')/group
-          def sample(p):
-              s=dict(l.split() for l in (p/'memory.stat').read_text().splitlines())
-              need(dict(l.split() for l in (p/'memory.events').read_text().splitlines())['oom_kill']=='0','fixture OOM')
-              return dict(anon=int(s['anon'])/MB,file=int(s['file'])/MB,current=int((p/'memory.current').read_text())/MB,peak=int((p/'memory.peak').read_text())/MB)
+          cat >> qualify.py <<'LAB_EOF'
           def measure(p,seconds):
               end=clock()+seconds;seq=[]
               while True:
                   seq.append(sample(p))
+                  if len(seq)%30==1:emit('progress',dict(samples=len(seq),last=seq[-1],anon_max=max(x['anon'] for x in seq)))
                   if clock()>=end:break
                   time.sleep(min(1,max(0,end-clock())))
               return dict(samples=len(seq),anon_median=statistics.median(x['anon'] for x in seq),anon_max=max(x['anon'] for x in seq),total_peak=max(x['peak'] for x in seq),last=seq[-1])
           def readiness():
               begin=clock()
-              for _ in range(100):
+              codes={}
+              for _ in range(30):
                   code=cmd('exec',app,'curl','--silent','--max-time','2','-o','/dev/null','--write-out','%{http_code}','http://127.0.0.1:3107/api/auth/get-session',require=False)
+                  key=code if code and code.isdigit() and len(code)==3 else '0'
+                  codes[key]=codes.get(key,0)+1
+                  emit('progress',dict(readiness_session_http=codes))
                   if code=='200':return round((clock()-begin)*1000,1)
-                  time.sleep(.2)
+                  time.sleep(1)
               raise Gate('frontend did not reach health')
           def require_evidence(val,mode):
               need(isinstance(val,dict) and val.get('ok') is True,'explicit client success required')
+              ep=val.get('endpoints')
+              need(ep and all(r['errors']==0 and r['calls']==sum(r['codes'].values()) for r in ep.values()),'endpoint results')
               if mode=='assets':
                   need(all(type(val.get(k))==int and val[k]>0 for k in ('javascript','stylesheets','fonts','png')),'asset evidence')
                   return
               need(mode in ('first','resume','load') and val.get('mode')==mode and val.get('session') is True and val.get('visible')==1,'session evidence')
               if mode=='first':
                   need((val.get('rejections'),val.get('signedRequests'),val.get('mockUploads'))==(4,6,2),'API fixture counters')
-              else:
-                  need(val.get('revoked') is True,'revocation evidence')
+              elif mode=='resume':
+                  need(val.get('revoked') is True and ep['revocation']['codes']=={'200':1},'independent revocation')
               if mode=='load':
+                  n=val['sessionReads'];m=val['appReads']
+                  need(54<=n<=60 and val['minGapMs']>=1000 and 432<=m<=480 and val['requests']==n+m,'load cadence')
+                  need(ep['session']['calls']==n and ep['announcements']['calls']==ep['status']['calls']==m//2 and m%2==0,'route coverage')
                   need(type(val.get('requests'))==int and val['requests']>0 and val.get('failures')==0 and 59<=val.get('seconds',0)<=90,'load evidence')
                   need(all(type(val.get(k)) in (int,float) and 0<=val[k]<100000 for k in ('requestsPerSecond','p50Ms','p95Ms','maxMs')),'latency evidence')
           def invoke(mode):
@@ -515,11 +568,12 @@ jobs:
               out=cmd(*args,node,'node','-',extra=variables,stdin=(here/f).read_bytes(),timeout=140)
               val=json.loads(out)
               require_evidence(val,mode)
-              # Preserve counters, timings and booleans only.
-              def sanitize(o):
-                  if type(o) in (int,float,bool):return o
-                  if type(o)==dict:return {k:sanitize(v) for k,v in o.items() if re.fullmatch('[a-zA-Z0-9_]{1,40}',k) and type(v) in (dict,int,float,bool)}
-              return sanitize(val)
+              return safe(val)
+          def snapshot():
+              return sample(stats_path(app))
+          def check_mode(mode):
+              try:emit(mode,invoke(mode))
+              finally:emit('sample',snapshot())
           def trial():
               global db,app,pw,backend,phase
               public=verify_inputs()
@@ -564,24 +618,28 @@ jobs:
                      ('3','lab-private','local','/','test',false,now());""")
               stage('check synthetic announcement visibility')
               need(sql("SELECT title FROM announcements WHERE is_published AND published_at<=now();")=='lab-visible','announcement fixture')
+              stage('seed status fixture')
+              sql("INSERT INTO service_statuses (id,name,status,headline,description) VALUES ('video-downloads','Lab','operational','lab-status','synthetic');")
               settings=dict(public,NODE_ENV='production',HOSTNAME='127.0.0.1',PORT='3107',DATABASE_URL=url,BETTER_AUTH_URL=public['NEXT_PUBLIC_APP_URL'],BETTER_AUTH_TRUSTED_ORIGINS=public['NEXT_PUBLIC_APP_URL'],BETTER_AUTH_SECRET=rng.token_hex(32),BACKEND_AUTH_SECRET=backend,BACKEND_INTERNAL_URL=public['NEXT_PUBLIC_API_URL'],DISABLE_SIGN_UP='false',NEXT_TELEMETRY_DISABLED='1')
               app=create(runner,'container:'+db,settings,['--cap-drop=ALL'])
               need(cmd('inspect','--format','{{len .Mounts}}',app)=='0','unexpected mount')
               stage('cold startup')
               start=clock();launch(app);readiness()
-              result={'cold_ready_ms':round((clock()-start)*1000,1),'cold_cgroup_MiB':sample(stats_path(app)),'production_approval':False}
+              emit('cold',dict(ms=round((clock()-start)*1000,1),**snapshot()))
               cmd('exec',app,'node','-e',"""const fs=require('fs');for(const f of ['server.js','.next/BUILD_ID','public/logo.png','.next/static','src/generated/prisma',process.env.PRISMA_QUERY_ENGINE_LIBRARY])fs.accessSync(f,fs.constants.R_OK);if(process.getuid()!==1001||process.env.NODE_ENV!=='production'||process.version!=='v22.23.4')process.exit(1)""")
-              print('Cold ready ms',result['cold_ready_ms'],flush=True)
-              result['assets']=invoke('assets');result['first']=invoke('first')
+              time.sleep(1)
+              check_mode('assets');check_mode('first')
               checksql='SELECT count(*) FROM users u JOIN account a ON a."userId"=u.id WHERE a."providerId"=\'credential\';'
               need(sql(checksql)=='1','auth account relation')
-              result['first_cgroup_MiB']=sample(stats_path(app))
+              emit('before_restart',snapshot())
+              time.sleep(1)
               cmd('stop','-t','20',app)
               need(cmd('inspect','--format','{{.State.OOMKilled}}',app)=='false','OOM at restart')
               start=clock();launch(app);readiness()
-              result['reopen_ms']=round((clock()-start)*1000,1)
-              result['resume']=invoke('resume');need(sql(checksql)=='1','authentication persistence')
-              path=stats_path(app);result['initial_idle']=measure(path,60);result['cycles']=[]
+              emit('reopen',dict(ms=round((clock()-start)*1000,1),**snapshot()))
+              time.sleep(1)
+              check_mode('resume');need(sql(checksql)=='1','authentication persistence')
+              path=stats_path(app);idle=[measure(path,60)];emit('initial_idle',idle[0])
               import concurrent.futures
               for i in range(3):
                   with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -589,17 +647,18 @@ jobs:
                       series=[]
                       while not job.done():
                           series.append(sample(path));time.sleep(.25)
-                      metrics=job.result()
+                          if len(series)%40==1:emit('progress',dict(cycle=i+1,samples=len(series),last=series[-1]))
+                      k=str(i+1)
+                      if series:emit('active'+k,dict(samples=len(series),anon_max=max(x['anon'] for x in series),anon_p95=pct([x['anon'] for x in series],.95),total_peak=max(x['peak'] for x in series)))
+                      emit('load'+k,job.result())
                   need(len(series)>=180,'insufficient sustained samples')
-                  cycle=dict(test=metrics,active_anon_max=max(x['anon'] for x in series),active_anon_p95=pct([x['anon'] for x in series],.95),idle=measure(path,60))
-                  result['cycles'].append(cycle)
+                  idle.append(measure(path,60));emit('idle'+k,idle[-1])
               stage('30 minute idle recovery')
-              result['final_idle']=measure(path,1800)
-              result['idle_gate']=all(v['anon_max']<=830 for v in [result['initial_idle'],result['final_idle']]+[q['idle'] for q in result['cycles']])
-              result['drift_MiB']=result['final_idle']['anon_median']-result['initial_idle']['anon_median']
+              idle.append(measure(path,1800));emit('final_idle',idle[-1])
+              passed=all(v['anon_max']<=830 for v in idle)
+              emit('decision',dict(idle_gate=passed,drift_MiB=idle[-1]['anon_median']-idle[0]['anon_median']))
               need(cmd('inspect','--format','{{.RestartCount}}',app)=='0','unexpected restart')
-              print(json.dumps(result,sort_keys=True,allow_nan=False),flush=True)
-              need(result['idle_gate'],'idle anonymous exceeds 830 MiB')
+              need(passed,'idle anonymous exceeds 830 MiB')
               stage('idle and functional gates passed')
           if __name__=='__main__':
               phase='preflight';owned=[];db=None
@@ -609,6 +668,8 @@ jobs:
                   env=dict(PATH='/usr/local/bin:/usr/bin:/bin',HOME=t,DOCKER_CONFIG=t,DOCKER_BUILDKIT='1')
                   try:trial()
                   except Exception as exc:
+                      try:emit('failure_memory',snapshot())
+                      except Exception:print('No live frontend sample available',flush=True)
                       print('HOLD',phase,type(exc).__name__,str(exc)[:130] if isinstance(exc,Gate) else 'redacted',file=sys.stderr)
                       sys.exit(1)
                   finally:clean()
